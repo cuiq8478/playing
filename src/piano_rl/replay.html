@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>双手钢琴仿真回放</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #101820; color: #e9eef3; font: 16px system-ui, sans-serif; }
+    main { max-width: 1150px; margin: auto; padding: 28px 20px; }
+    h1 { font-size: 26px; font-weight: 600; margin: 0 0 8px; }
+    p { color: #bdcbd7; line-height: 1.6; }
+    .legend { display: flex; gap: 24px; flex-wrap: wrap; margin: 20px 0; }
+    .left { color: #6fb9ff; } .right { color: #ffa66f; } .target { color: #b9a7ff; }
+    canvas { display: block; background: #1b2733; border-radius: 12px; width: 100%; height: 460px; }
+    .controls { display: flex; gap: 14px; align-items: center; margin: 20px 0; flex-wrap: wrap; }
+    input { flex: 1; min-width: 120px; accent-color: #8cbcff; }
+    button, select { font: inherit; padding: 8px 14px; background: #293e51; color: #fff; border: 1px solid #466179; border-radius: 6px; }
+    button { cursor: pointer; } output { font-variant-numeric: tabular-nums; min-width: 105px; }
+    #metrics { display: flex; gap: 25px; flex-wrap: wrap; }
+    #metrics span { padding: 12px 0; }
+    details { margin-top: 20px; color: #bdcbd7; }
+    @media(max-width: 600px) { main { padding: 18px 12px; } canvas { height: 380px; } }
+  </style>
+</head>
+<body>
+<main>
+  <h1>双手 · 黑白键同时弹奏</h1>
+  <p id="label"></p>
+  <div class="legend"><span class="left">● 左手</span><span class="right">● 右手</span><span class="target">● 曲谱目标</span><span>绿色：实际按下</span></div>
+  <canvas id="scene" aria-label="键盘、左右手指尖和键程的仿真回放"></canvas>
+  <div class="controls">
+    <button id="play" type="button">播放</button>
+    <label for="timeline">进度</label><input id="timeline" type="range" min="0" value="0" step="1">
+    <output id="time"></output>
+    <label for="speed">速度</label><select id="speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option></select>
+  </div>
+  <div id="metrics"></div>
+  <details><summary>这个回放表示什么？</summary><p>轨迹来自 MuJoCo 实际状态。上方为俯视图，下方为指尖与琴键高度的正视投影。机械结构是两组笛卡尔手腕和十个可移动指尖；连线仅用于识别手指，不代表真实机器人连杆。音符判定来自琴键位移，不是规划器直接触发。参考控制演示与 PPO 策略回放会分别标明。</p></details>
+</main>
+<script id="recording" type="application/json">__REPLAY_DATA__</script>
+<script>
+  const data = JSON.parse(document.getElementById('recording').textContent);
+  const canvas = document.getElementById('scene');
+  const context = canvas.getContext('2d');
+  const slider = document.getElementById('timeline');
+  const play = document.getElementById('play');
+  const speed = document.getElementById('speed');
+  const timeLabel = document.getElementById('time');
+  const pitches = new Set(data.notes.map(note => note.pitch));
+  const visibleKeys = data.keys.filter(key => pitches.has(key.pitch));
+  const lower = Math.min(...visibleKeys.map(key => key.x)) - 0.12;
+  const upper = Math.max(...visibleKeys.map(key => key.x)) + 0.12;
+  const duration = data.frames[data.frames.length - 1].time;
+  slider.max = data.frames.length - 1;
+  document.getElementById('label').textContent = data.label + ' · MuJoCo 简化结构 · 50 Hz';
+  const metrics = document.getElementById('metrics');
+  for (const [name, value] of [
+    ['音符召回率', (data.metrics.recall * 100).toFixed(1) + '%'],
+    ['误触', data.metrics.false_notes],
+    ['黑白键和弦成功率', data.metrics.mixed_chord_success_rate === null ? '不适用' : (data.metrics.mixed_chord_success_rate * 100).toFixed(1) + '%'],
+    ['按下时间误差', data.metrics.onset_mae_seconds === null ? '无匹配音符' : (data.metrics.onset_mae_seconds * 1000).toFixed(0) + ' ms']
+  ]) {
+    const element = document.createElement('span');
+    element.textContent = name + '：' + value;
+    metrics.appendChild(element);
+  }
+  let playing = false;
+  let timestamp = null;
+  let elapsed = 0;
+  function draw() {
+    const bounds = canvas.getBoundingClientRect();
+    const ratio = window.devicePixelRatio || 1;
+    canvas.width = Math.round(bounds.width * ratio);
+    canvas.height = Math.round(bounds.height * ratio);
+    context.setTransform(ratio, 0, 0, ratio, 0, 0);
+    const width = bounds.width;
+    const height = bounds.height;
+    const frame = data.frames[Number(slider.value)];
+    const xPosition = position => 24 + (position - lower) / (upper - lower) * (width - 48);
+    const yPosition = position => 55 + (0.16 - position) / 0.20 * (height * 0.5);
+    const zPosition = position => height - 35 - position * 750;
+    context.clearRect(0, 0, width, height);
+    context.fillStyle = '#b8c9d8';
+    context.font = '13px system-ui';
+    context.fillText('俯视 · 琴键与实际指尖位置', 20, 27);
+    context.fillText('正视 · 黑白键高度与按键行程', 20, height - 125);
+    for (const black of [false, true]) {
+      data.keys.forEach((key, index) => {
+        if (key.black !== black || key.x < lower || key.x > upper) return;
+        const keyWidth = key.width / (upper - lower) * (width - 48);
+        const front = key.black ? 0.055 : 0;
+        const back = key.black ? 0.145 : 0.15;
+        const pressed = frame.depth[index] >= 0.65;
+        const target = frame.target_pitches.includes(key.pitch);
+        context.fillStyle = pressed ? '#69c597' : target ? (black ? '#74619f' : '#c2afe9') : (black ? '#17202b' : '#dde4e8');
+        context.fillRect(xPosition(key.x) - keyWidth / 2, yPosition(back), keyWidth, yPosition(front) - yPosition(back));
+        context.fillRect(xPosition(key.x) - keyWidth / 2, zPosition(key.height - frame.depth[index] * key.travel), keyWidth, 7);
+        if (pitches.has(key.pitch)) {
+          context.fillStyle = black ? '#f3f0ff' : '#233141';
+          context.textAlign = 'center';
+          context.fillText(key.pitch, xPosition(key.x), yPosition(front) - 8);
+          context.textAlign = 'left';
+        }
+      });
+    }
+    frame.wrists.forEach((wrist, hand) => {
+      context.strokeStyle = hand === 0 ? '#6fb9ff' : '#ffa66f';
+      context.fillStyle = context.strokeStyle;
+      context.lineWidth = 2;
+      const palmY = yPosition(-0.035);
+      context.fillRect(xPosition(wrist[0]) - 24, palmY, 48, 8);
+      frame.tips.slice(hand * 5, hand * 5 + 5).forEach(tip => {
+        context.beginPath();
+        context.moveTo(xPosition(wrist[0]), palmY);
+        context.lineTo(xPosition(tip[0]), yPosition(tip[1]));
+        context.stroke();
+        context.beginPath();
+        context.arc(xPosition(tip[0]), yPosition(tip[1]), 5, 0, 2 * Math.PI);
+        context.fill();
+        context.beginPath();
+        context.arc(xPosition(tip[0]), zPosition(tip[2]), 4, 0, 2 * Math.PI);
+        context.fill();
+      });
+    });
+    timeLabel.textContent = frame.time.toFixed(2) + ' / ' + duration.toFixed(2) + ' s';
+  }
+  function tick(now) {
+    if (playing) {
+      if (timestamp !== null) elapsed += (now - timestamp) / 1000 * Number(speed.value);
+      slider.value = Math.min(data.frames.length - 1, Math.round(elapsed / 0.02));
+      draw();
+      if (elapsed >= duration) { playing = false; play.textContent = '重播'; }
+    }
+    timestamp = now;
+    requestAnimationFrame(tick);
+  }
+  play.addEventListener('click', () => {
+    if (elapsed >= duration) { elapsed = 0; slider.value = 0; }
+    playing = !playing;
+    play.textContent = playing ? '暂停' : '播放';
+    timestamp = null;
+  });
+  slider.addEventListener('input', () => { elapsed = data.frames[Number(slider.value)].time; draw(); });
+  new ResizeObserver(draw).observe(canvas);
+  draw();
+  requestAnimationFrame(tick);
+</script>
+</body>
+</html>
